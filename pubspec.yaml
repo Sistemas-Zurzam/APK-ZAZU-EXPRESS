@@ -1,5 +1,5 @@
 name: zazu_driver
-version: 2.2.13+44
+version: 2.2.14+45
 publish_to: none
 description: ZAZU Driver para Android e iOS conectado a Laravel 12.
 

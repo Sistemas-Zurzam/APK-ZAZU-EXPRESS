@@ -16,8 +16,14 @@ final secureStorageProvider = Provider(
 final tokenStorageProvider = Provider(
   (ref) => TokenStorage(ref.watch(secureStorageProvider)),
 );
-final apiProvider = Provider(
-  (ref) => ApiService(ref.watch(tokenStorageProvider)),
+// Con tipo explícito: apiProvider usa authProvider (logout al vencer la
+// sesión) y authProvider usa apiProvider; sin el tipo, Dart no puede
+// inferir ninguno de los dos («circularity found during type inference»).
+final Provider<ApiService> apiProvider = Provider<ApiService>(
+  (ref) => ApiService(
+    ref.watch(tokenStorageProvider),
+    onUnauthorized: () => ref.read(authProvider.notifier).logout(),
+  ),
 );
 
 class AuthState {

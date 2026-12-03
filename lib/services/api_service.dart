@@ -14,7 +14,7 @@ class LoginResult {
 }
 
 class ApiService {
-  ApiService(this._storage)
+  ApiService(this._storage, {Future<void> Function()? onUnauthorized})
     : _dio = Dio(
         BaseOptions(
           baseUrl: AppConfig.baseUrl,
@@ -25,7 +25,16 @@ class ApiService {
           receiveTimeout: const Duration(seconds: 45),
           headers: {'Accept': 'application/json'},
         ),
-      ) {
+      ),
+      _refreshDio = Dio(
+        BaseOptions(
+          baseUrl: AppConfig.baseUrl,
+          connectTimeout: const Duration(seconds: 40),
+          receiveTimeout: const Duration(seconds: 45),
+          headers: {'Accept': 'application/json'},
+        ),
+      ),
+      _onUnauthorized = onUnauthorized {
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
@@ -35,12 +44,82 @@ class ApiService {
           }
           handler.next(options);
         },
+        onError: (error, handler) async {
+          final request = error.requestOptions;
+          if (error.response?.statusCode == 401 &&
+              request.extra['authRetry'] == true) {
+            if (!_unauthorizedNotified) {
+              _unauthorizedNotified = true;
+              await _onUnauthorized?.call();
+            }
+            handler.next(error);
+            return;
+          }
+          if (error.response?.statusCode != 401 ||
+              request.extra['authRetry'] == true ||
+              request.path.endsWith('/login')) {
+            handler.next(error);
+            return;
+          }
+
+          final token = await _refreshAfterUnauthorized();
+          if (token == null) {
+            if (!_unauthorizedNotified) {
+              _unauthorizedNotified = true;
+              await _onUnauthorized?.call();
+            }
+            handler.next(error);
+            return;
+          }
+
+          request
+            ..headers['Authorization'] = 'Bearer $token'
+            ..extra['authRetry'] = true;
+          try {
+            handler.resolve(await _dio.fetch<dynamic>(request));
+          } on DioException catch (retryError) {
+            handler.next(retryError);
+          }
+        },
       ),
     );
   }
 
   final Dio _dio;
+  final Dio _refreshDio;
   final TokenStorage _storage;
+  final Future<void> Function()? _onUnauthorized;
+  Future<String?>? _refreshingToken;
+  bool _unauthorizedNotified = false;
+
+  Future<String?> _refreshAfterUnauthorized() {
+    return _refreshingToken ??= _refreshToken().whenComplete(() {
+      _refreshingToken = null;
+    });
+  }
+
+  Future<String?> _refreshToken() async {
+    final currentToken = await _storage.readToken();
+    if (currentToken == null || currentToken.isEmpty) return null;
+
+    try {
+      final response = await _refreshDio.post(
+        '/refresh',
+        options: Options(headers: {'Authorization': 'Bearer $currentToken'}),
+      );
+      final root = _asMap(response.data);
+      final token =
+          _findString(root, ['token', 'access_token']) ??
+          _findString(_asMap(root['data']), ['token', 'access_token']);
+      if (token == null || token.isEmpty) return null;
+
+      await _storage.replaceToken(token);
+      _unauthorizedNotified = false;
+      return token;
+    } on DioException {
+      return null;
+    }
+  }
 
   Future<LoginResult> login(String username, String password) async {
     final response = await _dio.post(
@@ -64,6 +143,7 @@ class ApiService {
     if (token == null || token.isEmpty || userJson.isEmpty) {
       throw StateError('El login no devolvió token o usuario.');
     }
+    _unauthorizedNotified = false;
     final user = AppUser.fromJson(userJson);
     if (_isExplicitNonDriver(userJson, user)) {
       throw StateError('Este usuario no es motorizado.');

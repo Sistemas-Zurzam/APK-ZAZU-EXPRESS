@@ -20,5 +20,8 @@ class TokenStorage {
     ]);
   }
 
+  Future<void> replaceToken(String token) =>
+      _storage.write(key: _tokenKey, value: token);
+
   Future<void> clear() => _storage.deleteAll();
 }
