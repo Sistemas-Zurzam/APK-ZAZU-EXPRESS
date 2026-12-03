@@ -1,5 +1,5 @@
 name: zazu_driver
-version: 2.2.12+43
+version: 2.2.13+44
 publish_to: none
 description: ZAZU Driver para Android e iOS conectado a Laravel 12.
 
@@ -18,7 +18,7 @@ dependencies:
   google_maps_flutter: ^2.14.2
   geolocator: ^13.0.4
   image_picker: ^1.1.2
-  mobile_scanner: ^6.0.11
+  mobile_scanner: ^7.5.0
   url_launcher: ^6.3.1
   intl: ^0.20.2
   # Dibuja el QR de Ligo Pay: el backend solo entrega la cadena EMV.

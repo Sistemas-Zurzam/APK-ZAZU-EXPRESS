@@ -35,8 +35,8 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
   bool _appActive = true;
 
   /// Hay un arranque o una parada de la cámara en curso. Mientras tanto no
-  /// se lanza otra: dos arranques seguidos chocan en Android y la librería
-  /// los muestra como «An unexpected error occurred.».
+  /// se lanza otra: con dos arranques seguidos mobile_scanner rechaza el
+  /// segundo (controllerInitializing).
   bool _syncing = false;
 
   /// Algo cambió durante el arranque o la parada en curso: al terminar se
@@ -89,15 +89,16 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
         if (!mounted) return;
         try {
           if (_shouldRun) {
-            // Si falla, start() no lanza: deja el error en el controlador y
-            // MobileScanner muestra _ScannerError.
+            // Si la cámara no abre, start() no lanza: deja el error en el
+            // controlador y MobileScanner muestra _ScannerError.
             await controller.start();
           } else {
             await controller.stop();
           }
         } catch (_) {
-          // stop() sobre una cámara que no llegó a arrancar: no hay nada
-          // que apagar.
+          // start() lanza si el controlador se cerró o aún no está unido al
+          // widget; stop() sobre una cámara que no llegó a arrancar no tiene
+          // nada que apagar. En ambos casos no hay nada más que hacer aquí.
         }
       } while (_resyncPending);
     } finally {
@@ -373,7 +374,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen>
           controller: controller,
           onDetect: _onDetect,
           errorBuilder:
-              (context, error, child) =>
+              (context, error) =>
                   _ScannerError(error: error, onRetry: _retryCamera),
         ),
         Positioned.fill(
