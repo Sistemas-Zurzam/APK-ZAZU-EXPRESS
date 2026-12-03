@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 import '../core/app_theme.dart';
 import '../models/order.dart';
@@ -19,7 +20,8 @@ class ScannerScreen extends ConsumerStatefulWidget {
   ConsumerState<ScannerScreen> createState() => _ScannerScreenState();
 }
 
-class _ScannerScreenState extends ConsumerState<ScannerScreen> {
+class _ScannerScreenState extends ConsumerState<ScannerScreen>
+    with WidgetsBindingObserver {
   final controller = MobileScannerController(
     formats: const [BarcodeFormat.qrCode],
     autoStart: false,
@@ -27,21 +29,97 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
   String result = 'Escanea el QR de la nota de venta';
   bool handled = false;
 
+  /// La app está en primer plano. Con la app en segundo plano (WhatsApp,
+  /// la cámara del teléfono…) se suelta la cámara para que otra app la use
+  /// y se vuelve a pedir al regresar.
+  bool _appActive = true;
+
+  /// Hay un arranque o una parada de la cámara en curso. Mientras tanto no
+  /// se lanza otra: dos arranques seguidos chocan en Android y la librería
+  /// los muestra como «An unexpected error occurred.».
+  bool _syncing = false;
+
+  /// Algo cambió durante el arranque o la parada en curso: al terminar se
+  /// vuelve a revisar si la cámara debe quedar prendida.
+  bool _resyncPending = false;
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     // IndexedStack mantiene esta pantalla montada todo el tiempo, incluso
-    // en pestañas distintas — sin este chequeo, la cámara quedaría prendida
-    // (y detectando códigos de cajas/etiquetas reales) para siempre.
-    if (ref.read(homeTabIndexProvider) == _scannerTabIndex) {
-      unawaited(controller.start());
-    }
+    // en pestañas distintas — _shouldRun evita que la cámara quede prendida
+    // (y detectando códigos de cajas/etiquetas reales) fuera del Escáner.
+    unawaited(_syncCamera());
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     controller.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final active = state == AppLifecycleState.resumed;
+    if (active == _appActive) return;
+    _appActive = active;
+    unawaited(_syncCamera());
+  }
+
+  /// La cámara va prendida solo en la pestaña Escáner, con la app al frente
+  /// y sin un resultado de escaneo en pantalla.
+  bool get _shouldRun =>
+      mounted &&
+      _appActive &&
+      !handled &&
+      ref.read(homeTabIndexProvider) == _scannerTabIndex;
+
+  /// Prende o apaga la cámara según [_shouldRun], de a una operación a la vez.
+  Future<void> _syncCamera() async {
+    if (_syncing) {
+      _resyncPending = true;
+      return;
+    }
+    _syncing = true;
+    try {
+      do {
+        _resyncPending = false;
+        if (!mounted) return;
+        try {
+          if (_shouldRun) {
+            // Si falla, start() no lanza: deja el error en el controlador y
+            // MobileScanner muestra _ScannerError.
+            await controller.start();
+          } else {
+            await controller.stop();
+          }
+        } catch (_) {
+          // stop() sobre una cámara que no llegó a arrancar: no hay nada
+          // que apagar.
+        }
+      } while (_resyncPending);
+    } finally {
+      _syncing = false;
+    }
+  }
+
+  /// Desde la pantalla de error: suelta lo que haya quedado de la cámara y
+  /// la vuelve a pedir.
+  Future<void> _retryCamera() async {
+    try {
+      await controller.stop();
+    } catch (_) {}
+    await _syncCamera();
+  }
+
+  Future<void> _toggleTorch() async {
+    try {
+      await controller.toggleTorch();
+    } catch (_) {
+      // Sin cámara funcionando no hay linterna que prender.
+    }
   }
 
   Future<void> _onDetect(BarcodeCapture capture) async {
@@ -51,7 +129,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
 
     handled = true;
     setState(() => result = value);
-    await controller.stop();
+    await _syncCamera();
 
     try {
       final orders = await ref.read(ordersProvider.future);
@@ -276,26 +354,28 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
     if (!mounted) return;
     handled = false;
     setState(() => result = 'Escanea el QR de la nota de venta');
-    // No reactivar la cámara si el usuario ya navegó a otra pestaña
-    // mientras se mostraba el resultado del escaneo anterior.
-    if (ref.read(homeTabIndexProvider) == _scannerTabIndex) {
-      await controller.start();
-    }
+    // _shouldRun no reactiva la cámara si el usuario ya navegó a otra
+    // pestaña mientras se mostraba el resultado del escaneo anterior.
+    await _syncCamera();
   }
 
   @override
   Widget build(BuildContext context) {
     ref.listen<int>(homeTabIndexProvider, (previous, next) {
-      if (next == _scannerTabIndex) {
-        unawaited(controller.start());
-      } else if (previous == _scannerTabIndex) {
-        unawaited(controller.stop());
+      if (next == _scannerTabIndex || previous == _scannerTabIndex) {
+        unawaited(_syncCamera());
       }
     });
 
     return Stack(
       children: [
-        MobileScanner(controller: controller, onDetect: _onDetect),
+        MobileScanner(
+          controller: controller,
+          onDetect: _onDetect,
+          errorBuilder:
+              (context, error, child) =>
+                  _ScannerError(error: error, onRetry: _retryCamera),
+        ),
         Positioned.fill(
           child: IgnorePointer(
             child: Center(
@@ -321,7 +401,7 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
                 children: [
                   Expanded(child: Text(result, textAlign: TextAlign.center)),
                   IconButton(
-                    onPressed: controller.toggleTorch,
+                    onPressed: _toggleTorch,
                     icon: const Icon(Icons.flashlight_on),
                   ),
                 ],
@@ -330,6 +410,106 @@ class _ScannerScreenState extends ConsumerState<ScannerScreen> {
           ),
         ),
       ],
+    );
+  }
+}
+
+/// Lo que se ve cuando la cámara no arranca: el motivo en palabras del
+/// motorizado, cómo salir del paso y el código técnico para soporte.
+class _ScannerError extends StatelessWidget {
+  const _ScannerError({required this.error, required this.onRetry});
+
+  final MobileScannerException error;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final (title, message) = switch (error.errorCode) {
+      MobileScannerErrorCode.permissionDenied => (
+        'Sin permiso para la cámara',
+        'Activa el permiso de Cámara para ZAZU en los ajustes del teléfono '
+            'y luego toca Reintentar.',
+      ),
+      MobileScannerErrorCode.unsupported => (
+        'No se encontró la cámara',
+        'El teléfono no entregó una cámara para escanear. Cierra las apps '
+            'que la estén usando y toca Reintentar.',
+      ),
+      _ => (
+        'No se pudo abrir la cámara',
+        'Puede estar ocupada por otra app (WhatsApp, la cámara del teléfono…). '
+            'Ciérrala y toca Reintentar.',
+      ),
+    };
+    final details = error.errorDetails;
+    final code = [
+      error.errorCode.name,
+      if (details?.code != null) details!.code!,
+      if (details?.message != null) details!.message!,
+    ].join(' · ');
+
+    return ColoredBox(
+      color: Colors.black,
+      child: Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.no_photography_outlined,
+                color: Colors.white,
+                size: 48,
+              ),
+              const SizedBox(height: 12),
+              Text(
+                title,
+                textAlign: TextAlign.center,
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 19,
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                message,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white70),
+              ),
+              const SizedBox(height: 18),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  FilledButton.icon(
+                    onPressed: onRetry,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Reintentar'),
+                  ),
+                  if (error.errorCode ==
+                      MobileScannerErrorCode.permissionDenied)
+                    OutlinedButton(
+                      onPressed: () => unawaited(Geolocator.openAppSettings()),
+                      style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.white,
+                      ),
+                      child: const Text('Abrir ajustes'),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 14),
+              // Para soporte: el motivo real que la librería no muestra.
+              Text(
+                code,
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: Colors.white38, fontSize: 11),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }
